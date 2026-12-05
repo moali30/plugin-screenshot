@@ -14,19 +14,19 @@ rem Removes the desktop / start menu shortcuts and the "start with Windows" entr
 if exist "%APPDIR%\ScreenshotKeeper.exe" start "" /wait "%APPDIR%\ScreenshotKeeper.exe" --uninstall
 
 echo.
-choice /c YN /m " Also delete ALL your saved screenshots"
+choice /c YN /m " Also delete ALL your saved screenshots and texts"
 if errorlevel 2 goto keep
 
 rmdir /s /q "%APPDIR%"
 echo.
-echo  Removed the app and all saved screenshots.
+echo  Removed the app and all saved screenshots and texts.
 goto end
 
 :keep
 del /q "%APPDIR%\ScreenshotKeeper.exe" >nul 2>&1
 echo.
-echo  Removed the app. Your screenshots are still here:
-echo    %APPDIR%\images
+echo  Removed the app. Your screenshots and texts are still here:
+echo    %APPDIR%
 
 :end
 echo.

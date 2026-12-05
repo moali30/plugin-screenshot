@@ -1,10 +1,17 @@
 ﻿// ScreenshotKeeper - خزنة الاسكرين شوت
 //
-// أداة بسيطة بتحفظ أي اسكرين شوت بتاخدها، وتخليك ترجع تنسخها تاني بكليك واحدة.
+// أداة بسيطة بتحفظ أي اسكرين شوت أو كلام بتنسخه، وتخليك ترجع تنسخه تاني بكليك واحدة،
+// وبتعرض الكلام العربي اللي بيطلع ملخبط (من كلود مثلاً) مظبوط من اليمين.
 //
-// Single-file WinForms app. It is written in C# 5 on purpose, so it compiles with
-// the csc.exe that ships inside every Windows (.NET Framework 4.x) - no SDK, no
-// downloads. See install.bat.
+// WinForms app written in C# 5 on purpose, so it compiles with the csc.exe that ships
+// inside every Windows (.NET Framework 4.x) - no SDK, no downloads. See install.bat.
+//
+//   ScreenshotKeeper.cs   entry point, data (screenshots, settings), clipboard, Windows helpers
+//   MainForm.cs           the main window: screenshots / copied texts / saved texts
+//   Texts.cs              copied-text history and saved texts (with categories)
+//   ArabicFormatter.cs    Markdown -> right-to-left HTML and clean plain text
+//   ArabicViewerForm.cs   the "show Arabic properly" window
+//   Dialogs.cs            settings, saved-text editor, small input box
 
 using System;
 using System.Collections.Generic;
@@ -26,9 +33,9 @@ using WinTimer = System.Windows.Forms.Timer;
 
 [assembly: AssemblyTitle("ScreenshotKeeper")]
 [assembly: AssemblyProduct("ScreenshotKeeper")]
-[assembly: AssemblyDescription("Keeps your screenshots so you can copy them again later")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyDescription("Keeps your screenshots and copied texts so you can copy them again later")]
+[assembly: AssemblyVersion("1.1.0.0")]
+[assembly: AssemblyFileVersion("1.1.0.0")]
 
 namespace ScreenshotKeeper
 {
@@ -141,1098 +148,6 @@ namespace ScreenshotKeeper
                 form.Dispose();
             }
             base.Dispose(disposing);
-        }
-    }
-
-    // ------------------------------------------------------------------------
-    // Main window
-    // ------------------------------------------------------------------------
-    enum MsgKind { Info, Ok, Warn, Error }
-
-    sealed class MainForm : Form
-    {
-        readonly Settings settings;
-        readonly Library library;
-        readonly MessageWindow msgWin;
-        readonly NotifyIcon tray;
-        readonly ToolStripMenuItem trayAuto;
-        readonly Button btnAuto;
-        readonly TextBox search;
-        readonly ToolStripStatusLabel lblMessage, lblInfo;
-        readonly ShotListView list;
-        readonly ImageList tiles;
-        readonly HashSet<string> tileKeys = new HashSet<string>();
-        readonly Label emptyLabel;
-        readonly ContextMenuStrip itemMenu;
-        readonly ToolStripMenuItem miCopy, miOpen, miRename, miPin, miShow, miDelete;
-        readonly WinTimer clipTimer, cleanupTimer, messageTimer, hideTimer;
-        readonly ListViewGroup gPinned, gToday, gYesterday, gWeek, gOlder;
-        readonly Size tileSize;
-
-        DateTime ignoreClipboardUntil = DateTime.MinValue;
-        int clipRetries;
-        bool exiting, released, draggingOut, editing, hotkeyOk, syncingAuto;
-
-        public MainForm()
-        {
-            settings = Settings.Load();
-            library = new Library();
-            library.Load();
-
-            Text = Program.Title;
-            Font = Ui.BaseFont;
-            Icon = Ui.AppIcon(32);
-            RightToLeft = RightToLeft.Yes;
-            RightToLeftLayout = true;
-            StartPosition = FormStartPosition.CenterScreen;
-            Size = new Size(Ui.S(980), Ui.S(680));
-            MinimumSize = new Size(Ui.S(560), Ui.S(380));
-            KeyPreview = true;
-            BackColor = Color.White;
-
-            // ---- toolbar ----
-            ToolTip tips = new ToolTip();
-
-            search = new TextBox();
-            search.Width = Ui.S(230);
-            search.Margin = new Padding(0, Ui.S(3), 0, 0);
-            search.TextChanged += delegate { RefreshList(); };
-            search.HandleCreated += delegate { Native.SetCueBanner(search, "دوّر بالاسم..."); };
-            tips.SetToolTip(search, "دوّر على صورة باسمها (Ctrl+F)");
-
-            Button btnPaste = MakeButton("لصق صورة");
-            btnPaste.Click += delegate { PasteFromClipboard(); };
-            tips.SetToolTip(btnPaste, "احفظ الصورة اللي في الحافظة دلوقتي (Ctrl+V)");
-
-            btnAuto = MakeButton("الحفظ التلقائي: شغال");
-            btnAuto.Click += delegate { SetAutoCapture(!settings.AutoCapture); };
-            tips.SetToolTip(btnAuto, "لما يكون شغال، أي اسكرين شوت تاخدها بتتحفظ هنا لوحدها. دوس عشان توقفه أو تشغله.");
-
-            Button btnFolder = MakeButton("فتح الفولدر");
-            btnFolder.Click += delegate { OpenFolder(); };
-            tips.SetToolTip(btnFolder, "افتح الفولدر اللي فيه الصور");
-
-            Button btnSettings = MakeButton("الإعدادات");
-            btnSettings.Click += delegate { OpenSettings(); };
-            tips.SetToolTip(btnSettings, "الاختصار، المسح التلقائي، التشغيل مع الويندوز");
-
-            Label lblSearch = new Label();
-            lblSearch.Text = "بحث:";
-            lblSearch.AutoSize = true;
-            lblSearch.Margin = new Padding(Ui.S(4), Ui.S(6), 0, 0);
-
-            FlowLayoutPanel startGroup = MakeBarGroup();
-            startGroup.Dock = DockStyle.Fill;
-            startGroup.Controls.Add(lblSearch);
-            startGroup.Controls.Add(search);
-            startGroup.Controls.Add(btnPaste);
-            startGroup.Controls.Add(btnAuto);
-
-            FlowLayoutPanel endGroup = MakeBarGroup();
-            endGroup.Controls.Add(btnFolder);
-            endGroup.Controls.Add(btnSettings);
-
-            TableLayoutPanel bar = new TableLayoutPanel();
-            bar.Dock = DockStyle.Top;
-            bar.AutoSize = true;
-            bar.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            bar.BackColor = Ui.ToolbarBack;
-            bar.Padding = new Padding(Ui.S(10), Ui.S(8), Ui.S(10), Ui.S(8));
-            bar.ColumnCount = 2;
-            bar.RowCount = 1;
-            bar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
-            bar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            bar.Controls.Add(startGroup, 0, 0);
-            bar.Controls.Add(endGroup, 1, 0);
-
-            Panel barLine = new Panel();
-            barLine.Dock = DockStyle.Top;
-            barLine.Height = 1;
-            barLine.BackColor = Ui.Border;
-
-            // ---- status bar ----
-            StatusStrip status = new StatusStrip();
-            status.SizingGrip = false;
-            status.BackColor = Ui.ToolbarBack;
-            lblMessage = new ToolStripStatusLabel();
-            lblMessage.Spring = true;
-            lblMessage.TextAlign = ContentAlignment.MiddleLeft;
-            lblInfo = new ToolStripStatusLabel();
-            lblInfo.ForeColor = Color.DimGray;
-            status.Items.Add(lblMessage);
-            status.Items.Add(lblInfo);
-
-            // ---- list of screenshots ----
-            tileSize = Ui.TileSize();
-            tiles = new ImageList();
-            tiles.ColorDepth = ColorDepth.Depth32Bit;
-            tiles.ImageSize = tileSize;
-
-            list = new ShotListView(new Size(tileSize.Width + Ui.S(26), tileSize.Height + Ui.S(50)));
-            list.Dock = DockStyle.Fill;
-            list.View = View.LargeIcon;
-            list.LargeImageList = tiles;
-            list.MultiSelect = true;
-            list.HideSelection = false;
-            list.ShowItemToolTips = true;
-            list.LabelWrap = true;
-            list.BorderStyle = BorderStyle.None;
-            list.BackColor = Color.White;
-            list.AllowDrop = true;
-            list.ShowGroups = true;
-
-            gPinned = new ListViewGroup("pinned", "مثبتة");
-            gToday = new ListViewGroup("today", "النهاردة");
-            gYesterday = new ListViewGroup("yesterday", "امبارح");
-            gWeek = new ListViewGroup("week", "آخر أسبوع");
-            gOlder = new ListViewGroup("older", "أقدم");
-            list.Groups.AddRange(new ListViewGroup[] { gPinned, gToday, gYesterday, gWeek, gOlder });
-
-            list.MouseClick += OnListMouseClick;
-            list.KeyDown += OnListKeyDown;
-            list.AfterLabelEdit += OnAfterLabelEdit;
-            list.ItemDrag += OnItemDrag;
-            list.DragEnter += OnDragOver;
-            list.DragOver += OnDragOver;
-            list.DragDrop += OnDragDrop;
-
-            emptyLabel = new Label();
-            emptyLabel.Dock = DockStyle.Fill;
-            emptyLabel.TextAlign = ContentAlignment.MiddleCenter;
-            emptyLabel.ForeColor = Color.DimGray;
-            emptyLabel.Font = Ui.BigFont;
-            emptyLabel.BackColor = Color.White;
-            emptyLabel.AllowDrop = true;
-            emptyLabel.Visible = false;
-            emptyLabel.DragEnter += OnDragOver;
-            emptyLabel.DragOver += OnDragOver;
-            emptyLabel.DragDrop += OnDragDrop;
-
-            Panel body = new Panel();
-            body.Dock = DockStyle.Fill;
-            body.Controls.Add(list);
-            body.Controls.Add(emptyLabel);
-
-            // ---- right-click menu on a screenshot ----
-            itemMenu = new ContextMenuStrip();
-            itemMenu.RightToLeft = RightToLeft.Yes;
-            miCopy = MakeMenuItem(itemMenu, "نسخ", "Enter", delegate { CopySelected(); });
-            miCopy.Font = new Font(miCopy.Font, FontStyle.Bold);
-            miOpen = MakeMenuItem(itemMenu, "فتح الصورة", "", delegate { OpenSelected(); });
-            miRename = MakeMenuItem(itemMenu, "تسمية", "F2", delegate { BeginRename(); });
-            miPin = MakeMenuItem(itemMenu, "تثبيت فوق", "", delegate { TogglePinSelected(); });
-            miShow = MakeMenuItem(itemMenu, "إظهار في الفولدر", "", delegate { ShowSelectedInFolder(); });
-            itemMenu.Items.Add(new ToolStripSeparator());
-            miDelete = MakeMenuItem(itemMenu, "مسح", "Delete", delegate { DeleteSelected(); });
-            itemMenu.Opening += OnItemMenuOpening;
-            list.ContextMenuStrip = itemMenu;
-
-            Controls.Add(body);
-            Controls.Add(barLine);
-            Controls.Add(bar);
-            Controls.Add(status);
-
-            // ---- tray icon (next to the clock) ----
-            ContextMenuStrip trayMenu = new ContextMenuStrip();
-            trayMenu.RightToLeft = RightToLeft.Yes;
-            ToolStripMenuItem trayOpen = MakeMenuItem(trayMenu, "فتح", "", delegate { ShowFromTray(); });
-            trayOpen.Font = new Font(trayOpen.Font, FontStyle.Bold);
-            trayAuto = MakeMenuItem(trayMenu, "احفظ الاسكرين شوت تلقائياً", "", null);
-            trayAuto.CheckOnClick = true;
-            trayAuto.CheckedChanged += delegate { SetAutoCapture(trayAuto.Checked); };
-            MakeMenuItem(trayMenu, "الإعدادات...", "", delegate { OpenSettings(); });
-            MakeMenuItem(trayMenu, "فتح الفولدر", "", delegate { OpenFolder(); });
-            trayMenu.Items.Add(new ToolStripSeparator());
-            MakeMenuItem(trayMenu, "خروج", "", delegate { ExitApp(); });
-
-            tray = new NotifyIcon();
-            tray.Icon = Ui.AppIcon(SystemInformation.SmallIconSize.Width);
-            tray.Text = Program.Title;
-            tray.ContextMenuStrip = trayMenu;
-            tray.MouseClick += delegate(object sender, MouseEventArgs e)
-            {
-                if (e.Button == MouseButtons.Left) ToggleWindow();
-            };
-            tray.BalloonTipClicked += delegate { ShowFromTray(); };
-            tray.Visible = true;
-
-            // ---- timers ----
-            clipTimer = new WinTimer();
-            clipTimer.Interval = 300;   // let the screenshot tool finish writing to the clipboard
-            clipTimer.Tick += OnClipTimer;
-
-            cleanupTimer = new WinTimer();
-            cleanupTimer.Interval = 60 * 60 * 1000;
-            cleanupTimer.Tick += delegate { RunCleanup(); };
-            cleanupTimer.Start();
-
-            messageTimer = new WinTimer();
-            messageTimer.Interval = 6000;
-            messageTimer.Tick += delegate { messageTimer.Stop(); lblMessage.Text = ""; };
-
-            hideTimer = new WinTimer();
-            hideTimer.Interval = 450;
-            hideTimer.Tick += delegate { hideTimer.Stop(); if (Visible) Hide(); };
-
-            // ---- clipboard watcher + global hotkey ----
-            msgWin = new MessageWindow();
-            msgWin.ClipboardChanged += OnClipboardChanged;
-            msgWin.HotkeyPressed += delegate { ToggleWindow(); };
-
-            SetAutoCapture(settings.AutoCapture);
-            Startup.Apply(settings.RunAtStartup);
-            hotkeyOk = msgWin.SetHotkey(settings.HotkeyMods, settings.HotkeyKey);
-            if (!hotkeyOk)
-            {
-                tray.ShowBalloonTip(8000, Program.Title,
-                    "الاختصار " + settings.HotkeyText + " مستخدم في برنامج تاني. غيّره من الإعدادات.",
-                    ToolTipIcon.Warning);
-            }
-            RunCleanup();
-            UpdateInfo();
-        }
-
-        static Button MakeButton(string text)
-        {
-            Button b = new Button();
-            b.Text = text;
-            b.AutoSize = true;
-            b.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            b.FlatStyle = FlatStyle.Flat;
-            b.FlatAppearance.BorderColor = Ui.Border;
-            b.BackColor = Color.White;
-            b.UseVisualStyleBackColor = false;
-            b.Cursor = Cursors.Hand;
-            b.Padding = new Padding(Ui.S(8), Ui.S(2), Ui.S(8), Ui.S(2));
-            b.Margin = new Padding(Ui.S(8), 0, 0, 0);
-            return b;
-        }
-
-        static FlowLayoutPanel MakeBarGroup()
-        {
-            FlowLayoutPanel p = new FlowLayoutPanel();
-            p.FlowDirection = FlowDirection.LeftToRight;   // mirrored automatically in RTL
-            p.WrapContents = false;
-            p.AutoSize = true;
-            p.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            p.Margin = Padding.Empty;
-            return p;
-        }
-
-        static ToolStripMenuItem MakeMenuItem(ContextMenuStrip menu, string text, string keys, Action onClick)
-        {
-            ToolStripMenuItem mi = new ToolStripMenuItem(text);
-            if (keys.Length > 0) mi.ShortcutKeyDisplayString = keys;
-            if (onClick != null) mi.Click += delegate { onClick(); };
-            menu.Items.Add(mi);
-            return mi;
-        }
-
-        // ---------------- window show / hide ----------------
-
-        public void ShowFromTray()
-        {
-            if (exiting) return;
-            hideTimer.Stop();
-            RefreshList();
-            if (!Visible) Show();
-            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
-            Activate();
-            Native.BringToFront(Handle);
-
-            if (list.Visible)
-            {
-                list.Focus();
-                if (list.SelectedItems.Count == 0 && list.Items.Count > 0)
-                {
-                    // Pre-select the newest screenshot, so Enter copies it right away.
-                    ListViewItem newest = list.Items.Cast<ListViewItem>()
-                        .OrderByDescending(i => ((Shot)i.Tag).Created).First();
-                    newest.Selected = true;
-                    newest.Focused = true;
-                    newest.EnsureVisible();
-                }
-            }
-        }
-
-        void ToggleWindow()
-        {
-            if (Visible && WindowState != FormWindowState.Minimized && Native.IsForeground(Handle))
-                Hide();
-            else
-                ShowFromTray();
-        }
-
-        protected override void OnFormClosing(FormClosingEventArgs e)
-        {
-            if (!exiting && e.CloseReason == CloseReason.UserClosing)
-            {
-                // The X button only hides the window; the app keeps saving screenshots.
-                e.Cancel = true;
-                Hide();
-                if (!settings.TrayHintShown)
-                {
-                    settings.TrayHintShown = true;
-                    settings.Save();
-                    tray.ShowBalloonTip(8000, Program.Title,
-                        "الأداة لسه شغالة هنا جنب الساعة وبتحفظ الاسكرين شوت.\n" +
-                        "افتحها بـ " + settings.HotkeyText + " أو بالأيقونة. للخروج: كليك يمين على الأيقونة > خروج.",
-                        ToolTipIcon.Info);
-                }
-                return;
-            }
-            base.OnFormClosing(e);
-        }
-
-        protected override void OnFormClosed(FormClosedEventArgs e)
-        {
-            base.OnFormClosed(e);
-            ReleaseResources();
-            if (!exiting)
-            {
-                exiting = true;
-                Application.ExitThread();
-            }
-        }
-
-        public void ExitApp()
-        {
-            exiting = true;
-            ReleaseResources();
-            Application.ExitThread();
-        }
-
-        void ReleaseResources()
-        {
-            if (released) return;
-            released = true;
-            clipTimer.Stop();
-            cleanupTimer.Stop();
-            hideTimer.Stop();
-            messageTimer.Stop();
-            tray.Visible = false;
-            tray.Dispose();
-            msgWin.Dispose();
-        }
-
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing) ReleaseResources();
-            base.Dispose(disposing);
-        }
-
-        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
-        {
-            if (editing)
-                return base.ProcessCmdKey(ref msg, keyData);
-
-            if (keyData == (Keys.Control | Keys.V))
-            {
-                bool searchHasFocus = search.Focused;
-                if (!searchHasFocus || ClipboardHelper.SafeHasImageOrFiles())
-                {
-                    PasteFromClipboard();
-                    return true;
-                }
-            }
-            else if (keyData == (Keys.Control | Keys.F))
-            {
-                search.Focus();
-                search.SelectAll();
-                return true;
-            }
-            else if (keyData == Keys.Escape)
-            {
-                if (search.Focused && search.Text.Length > 0)
-                    search.Clear();
-                else
-                    Hide();
-                return true;
-            }
-            return base.ProcessCmdKey(ref msg, keyData);
-        }
-
-        // ---------------- list ----------------
-
-        void RefreshList()
-        {
-            string q = search.Text.Trim();
-            HashSet<string> selected = new HashSet<string>(SelectedShots().Select(s => s.Id));
-
-            IEnumerable<Shot> shots = library.Items;
-            if (q.Length > 0) shots = shots.Where(s => s.Matches(q));
-            List<Shot> ordered = shots
-                .OrderByDescending(s => s.Pinned)
-                .ThenByDescending(s => s.Created)
-                .ToList();
-
-            Cursor old = Cursor.Current;
-            Cursor.Current = Cursors.WaitCursor;
-            list.BeginUpdate();
-            try
-            {
-                list.Items.Clear();
-                foreach (Shot s in ordered)
-                {
-                    EnsureTile(s);
-                    ListViewItem it = new ListViewItem(s.DisplayName, s.Id);
-                    it.Tag = s;
-                    it.Group = GroupFor(s);
-                    it.ToolTipText = s.Tooltip;
-                    list.Items.Add(it);
-                    if (selected.Contains(s.Id)) it.Selected = true;
-                }
-            }
-            finally
-            {
-                list.EndUpdate();
-                Cursor.Current = old;
-            }
-
-            bool empty = ordered.Count == 0;
-            if (empty)
-                emptyLabel.Text = library.Items.Count == 0 ? EmptyText() : "مفيش صور بالاسم ده.";
-            emptyLabel.Visible = empty;
-            list.Visible = !empty;
-            UpdateInfo();
-        }
-
-        string EmptyText()
-        {
-            string first = settings.AutoCapture
-                ? "خد اسكرين شوت (Win+Shift+S أو زرار PrtScn) وهتلاقيها اتحفظت هنا لوحدها."
-                : "انسخ أي صورة واضغط Ctrl+V هنا عشان تتحفظ.";
-            return "لسه مفيش صور هنا.\n\n" + first +
-                   "\nوممكن كمان تسحب صور وترميها هنا.\n\n" +
-                   "بعد كده: دوس على أي صورة تتنسخ، وروح الصقها مكان ما تحب.";
-        }
-
-        ListViewGroup GroupFor(Shot s)
-        {
-            if (s.Pinned) return gPinned;
-            DateTime d = s.Created.Date, today = DateTime.Today;
-            if (d >= today) return gToday;
-            if (d >= today.AddDays(-1)) return gYesterday;
-            if (d >= today.AddDays(-7)) return gWeek;
-            return gOlder;
-        }
-
-        void EnsureTile(Shot s)
-        {
-            if (tileKeys.Contains(s.Id)) return;
-            tiles.Images.Add(s.Id, ImageUtil.MakeTile(s, tileSize));
-            tileKeys.Add(s.Id);
-        }
-
-        void RemoveTile(string id)
-        {
-            if (!tileKeys.Remove(id)) return;
-            tiles.Images.RemoveByKey(id);
-        }
-
-        List<Shot> SelectedShots()
-        {
-            return list.SelectedItems.Cast<ListViewItem>().Select(i => (Shot)i.Tag).ToList();
-        }
-
-        void SelectShot(Shot s)
-        {
-            if (s == null) return;
-            foreach (ListViewItem it in list.Items)
-            {
-                bool match = it.Tag == s;
-                it.Selected = match;
-                if (match)
-                {
-                    it.Focused = true;
-                    it.EnsureVisible();
-                }
-            }
-        }
-
-        void UpdateInfo()
-        {
-            int n = library.Items.Count;
-            lblInfo.Text = string.Format("{0}   •   اختصار الفتح: {1}{2}   •   الحفظ التلقائي: {3}",
-                Ui.CountText(n), Ui.Ltr(settings.HotkeyText), hotkeyOk ? "" : " (مش شغال)",
-                settings.AutoCapture ? "شغال" : "متوقف");
-            string tip = Program.Title + " - " + Ui.CountText(n);
-            tray.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
-        }
-
-        void ShowMessage(string text, MsgKind kind)
-        {
-            lblMessage.Text = text;
-            switch (kind)
-            {
-                case MsgKind.Ok: lblMessage.ForeColor = Ui.OkColor; break;
-                case MsgKind.Warn: lblMessage.ForeColor = Ui.WarnColor; break;
-                case MsgKind.Error: lblMessage.ForeColor = Ui.ErrorColor; break;
-                default: lblMessage.ForeColor = SystemColors.ControlText; break;
-            }
-            messageTimer.Stop();
-            messageTimer.Start();
-        }
-
-        // ---------------- mouse & keyboard on the list ----------------
-
-        void OnListMouseClick(object sender, MouseEventArgs e)
-        {
-            if (e.Button != MouseButtons.Left) return;
-            if ((Control.ModifierKeys & (Keys.Control | Keys.Shift)) != 0) return; // multi-select
-            ListViewItem it = list.GetItemAt(e.X, e.Y);
-            if (it != null) CopyShot((Shot)it.Tag);
-        }
-
-        void OnListKeyDown(object sender, KeyEventArgs e)
-        {
-            if (e.KeyCode == Keys.Enter) { CopySelected(); e.Handled = true; }
-            else if (e.KeyCode == Keys.Delete) { DeleteSelected(); e.Handled = true; }
-            else if (e.KeyCode == Keys.F2) { BeginRename(); e.Handled = true; }
-            else if (e.KeyCode == Keys.A && e.Control)
-            {
-                foreach (ListViewItem it in list.Items) it.Selected = true;
-                e.Handled = true;
-            }
-        }
-
-        void OnItemMenuOpening(object sender, System.ComponentModel.CancelEventArgs e)
-        {
-            List<Shot> sel = SelectedShots();
-            if (sel.Count == 0) { e.Cancel = true; return; }
-            bool one = sel.Count == 1;
-            miCopy.Enabled = one;
-            miOpen.Enabled = one;
-            miRename.Enabled = one;
-            miShow.Enabled = one;
-            miPin.Text = sel.All(s => s.Pinned) ? "إلغاء التثبيت" : "تثبيت فوق";
-            miDelete.Text = one ? "مسح" : "مسح " + Ui.CountText(sel.Count);
-        }
-
-        // ---------------- actions ----------------
-
-        void CopySelected()
-        {
-            List<Shot> sel = SelectedShots();
-            if (sel.Count > 0) CopyShot(sel[0]);
-        }
-
-        void CopyShot(Shot s)
-        {
-            try
-            {
-                byte[] png = File.ReadAllBytes(s.ImagePath);
-                using (MemoryStream ms = new MemoryStream(png))
-                using (Image img = Image.FromStream(ms))
-                using (Bitmap bmp = new Bitmap(img))
-                {
-                    DataObject data = new DataObject();
-                    data.SetData(DataFormats.Bitmap, true, bmp);
-                    data.SetData("PNG", false, new MemoryStream(png));
-                    // Don't re-save the image we are putting on the clipboard ourselves.
-                    ignoreClipboardUntil = DateTime.UtcNow.AddSeconds(2);
-                    Clipboard.SetDataObject(data, true, 10, 100);
-                }
-                ShowMessage("✓ اتنسخت - روح اعمل Ctrl+V في المكان اللي عايزه", MsgKind.Ok);
-                if (settings.HideAfterCopy) hideTimer.Start();
-            }
-            catch (Exception ex)
-            {
-                Util.Log(ex);
-                ShowMessage("معرفتش أنسخ الصورة: " + ex.Message, MsgKind.Error);
-            }
-        }
-
-        void PasteFromClipboard()
-        {
-            try
-            {
-                if (Clipboard.ContainsFileDropList())
-                {
-                    List<string> files = Clipboard.GetFileDropList().Cast<string>()
-                        .Where(ClipboardHelper.IsImageFile).ToList();
-                    if (files.Count > 0) { ImportFiles(files); return; }
-                }
-                Bitmap bmp = ClipboardHelper.ReadImage(Clipboard.GetDataObject());
-                if (bmp == null)
-                {
-                    ShowMessage("مفيش صورة في الحافظة. خد اسكرين شوت الأول وبعدين الصقها هنا.", MsgKind.Warn);
-                    return;
-                }
-                using (bmp) AddBitmap(bmp, "", true);
-            }
-            catch (ExternalException)
-            {
-                ShowMessage("الحافظة مشغولة دلوقتي، جرّب تاني.", MsgKind.Warn);
-            }
-        }
-
-        Shot AddBitmap(Bitmap bmp, string name, bool fromUser)
-        {
-            bool duplicate;
-            Shot s;
-            try
-            {
-                s = library.Add(bmp, name, out duplicate);
-            }
-            catch (Exception ex)
-            {
-                Util.Log(ex);
-                ShowMessage("حصلت مشكلة وأنا بحفظ الصورة: " + ex.Message, MsgKind.Error);
-                return null;
-            }
-
-            if (duplicate)
-            {
-                if (fromUser)
-                {
-                    ShowMessage("الصورة دي محفوظة عندك قبل كده.", MsgKind.Info);
-                    if (Visible) { RefreshList(); SelectShot(s); }
-                }
-                return s;
-            }
-
-            if (Visible) { RefreshList(); SelectShot(s); }
-            else UpdateInfo();
-            ShowMessage("✓ اتحفظت صورة جديدة", MsgKind.Ok);
-            return s;
-        }
-
-        void ImportFiles(IEnumerable<string> files)
-        {
-            int added = 0, dup = 0, failed = 0;
-            Shot last = null;
-            foreach (string f in files)
-            {
-                if (!ClipboardHelper.IsImageFile(f)) continue;
-                try
-                {
-                    using (Bitmap bmp = ImageUtil.LoadBitmap(f))
-                    {
-                        bool d;
-                        last = library.Add(bmp, Path.GetFileNameWithoutExtension(f), out d);
-                        if (d) dup++; else added++;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Util.Log(ex);
-                    failed++;
-                }
-            }
-            RefreshList();
-            SelectShot(last);
-
-            List<string> parts = new List<string>();
-            if (added > 0) parts.Add("✓ اتحفظ " + Ui.CountText(added));
-            if (dup > 0) parts.Add(Ui.CountText(dup) + " كانت محفوظة قبل كده");
-            if (failed > 0) parts.Add(Ui.CountText(failed) + " معرفتش أفتحها");
-            if (parts.Count == 0) parts.Add("مفيش صور في الملفات دي");
-            ShowMessage(string.Join("  •  ", parts), failed > 0 ? MsgKind.Warn : MsgKind.Ok);
-        }
-
-        void DeleteSelected()
-        {
-            List<Shot> sel = SelectedShots();
-            if (sel.Count == 0) return;
-            string q = sel.Count == 1 ? "تمسح الصورة دي؟" : "تمسح " + Ui.CountText(sel.Count) + "؟";
-            if (sel.Any(s => s.Pinned)) q += "\n(فيهم صور مثبتة)";
-            if (!Ui.Ask(this, q)) return;
-
-            foreach (Shot s in sel)
-            {
-                library.Remove(s);
-                RemoveTile(s.Id);
-            }
-            library.Save();
-            RefreshList();
-            ShowMessage(sel.Count == 1 ? "اتمسحت" : "اتمسح " + Ui.CountText(sel.Count), MsgKind.Info);
-        }
-
-        void TogglePinSelected()
-        {
-            List<Shot> sel = SelectedShots();
-            if (sel.Count == 0) return;
-            bool pin = !sel.All(s => s.Pinned);
-            foreach (Shot s in sel) s.Pinned = pin;
-            library.Save();
-            RefreshList();
-            ShowMessage(pin ? "اتثبتت فوق، ومش هتتمسح لوحدها" : "اتلغى التثبيت", MsgKind.Info);
-        }
-
-        void BeginRename()
-        {
-            if (list.SelectedItems.Count != 1) return;
-            ListViewItem it = list.SelectedItems[0];
-            Shot s = (Shot)it.Tag;
-            editing = true;
-            list.LabelEdit = true;
-            it.Text = s.Name;   // start from the real name (empty for unnamed screenshots)
-            it.BeginEdit();
-        }
-
-        void OnAfterLabelEdit(object sender, LabelEditEventArgs e)
-        {
-            ListViewItem it = list.Items[e.Item];
-            Shot s = (Shot)it.Tag;
-            e.CancelEdit = true;   // we set the text ourselves below
-            if (e.Label != null)
-            {
-                s.Name = Library.CleanName(e.Label);
-                library.Save();
-                ShowMessage(s.Name.Length > 0 ? "✓ اتسمت \"" + s.Name + "\"" : "اتشال الاسم", MsgKind.Ok);
-            }
-            list.LabelEdit = false;
-            editing = false;
-            BeginInvoke(new MethodInvoker(delegate
-            {
-                it.Text = s.DisplayName;
-                it.ToolTipText = s.Tooltip;
-            }));
-        }
-
-        void OpenSelected()
-        {
-            List<Shot> sel = SelectedShots();
-            if (sel.Count == 1) Util.Open(sel[0].ImagePath);
-        }
-
-        void ShowSelectedInFolder()
-        {
-            List<Shot> sel = SelectedShots();
-            if (sel.Count == 1) Util.ShowInExplorer(sel[0].ImagePath);
-        }
-
-        void OpenFolder()
-        {
-            Util.Open(Paths.Images);
-        }
-
-        void SetAutoCapture(bool on)
-        {
-            if (syncingAuto) return;
-            syncingAuto = true;
-            try
-            {
-                if (settings.AutoCapture != on)
-                {
-                    settings.AutoCapture = on;
-                    settings.Save();
-                }
-                btnAuto.Text = on ? "الحفظ التلقائي: شغال" : "الحفظ التلقائي: متوقف";
-                btnAuto.ForeColor = on ? Ui.OkColor : Ui.WarnColor;
-                trayAuto.Checked = on;
-                UpdateInfo();
-            }
-            finally
-            {
-                syncingAuto = false;
-            }
-        }
-
-        void OpenSettings()
-        {
-            ShowFromTray();
-            using (SettingsForm f = new SettingsForm(settings))
-            {
-                if (f.ShowDialog(this) != DialogResult.OK) return;
-                f.ApplyTo(settings);
-                settings.Save();
-
-                SetAutoCapture(settings.AutoCapture);
-                Startup.Apply(settings.RunAtStartup);
-                hotkeyOk = msgWin.SetHotkey(settings.HotkeyMods, settings.HotkeyKey);
-                if (!hotkeyOk)
-                    Ui.Warn(this, "الاختصار " + settings.HotkeyText + " مستخدم في برنامج تاني.\nاختار اختصار غيره من الإعدادات.");
-                int removed = RunCleanup();
-                RefreshList();
-                ShowMessage(removed > 0 ? "✓ اتحفظت الإعدادات، واتمسح " + Ui.CountText(removed) + " قديمة"
-                                        : "✓ اتحفظت الإعدادات", MsgKind.Ok);
-            }
-        }
-
-        int RunCleanup()
-        {
-            if (settings.RetentionDays <= 0) return 0;
-            List<Shot> removed = library.RemoveOlderThan(DateTime.Now.AddDays(-settings.RetentionDays));
-            foreach (Shot s in removed) RemoveTile(s.Id);
-            if (removed.Count > 0)
-            {
-                if (Visible) RefreshList();
-                else UpdateInfo();
-            }
-            return removed.Count;
-        }
-
-        // ---------------- clipboard watching ----------------
-
-        void OnClipboardChanged(object sender, EventArgs e)
-        {
-            if (!settings.AutoCapture) return;
-            if (DateTime.UtcNow < ignoreClipboardUntil) return;
-            clipRetries = 0;
-            clipTimer.Stop();
-            clipTimer.Start();
-        }
-
-        void OnClipTimer(object sender, EventArgs e)
-        {
-            clipTimer.Stop();
-            Bitmap bmp;
-            try
-            {
-                IDataObject data = Clipboard.GetDataObject();
-                if (!ClipboardHelper.LooksLikeScreenshot(data)) return;
-                bmp = ClipboardHelper.ReadImage(data);
-            }
-            catch (ExternalException)
-            {
-                // Another program is holding the clipboard; try again shortly.
-                if (++clipRetries <= 5) clipTimer.Start();
-                return;
-            }
-            catch (Exception ex)
-            {
-                Util.Log(ex);
-                return;
-            }
-            if (bmp == null) return;
-            using (bmp) AddBitmap(bmp, "", false);
-        }
-
-        // ---------------- drag & drop ----------------
-
-        void OnItemDrag(object sender, ItemDragEventArgs e)
-        {
-            // Drag screenshots out of the window straight into a chat, an e-mail, a folder...
-            string[] paths = SelectedShots().Select(s => s.ImagePath).Where(File.Exists).ToArray();
-            if (paths.Length == 0) return;
-            DataObject data = new DataObject();
-            data.SetData(DataFormats.FileDrop, paths);
-            draggingOut = true;
-            try { list.DoDragDrop(data, DragDropEffects.Copy); }
-            finally { draggingOut = false; }
-        }
-
-        void OnDragOver(object sender, DragEventArgs e)
-        {
-            bool ok = !draggingOut && (ClipboardHelper.HasImageFiles(e.Data) || ClipboardHelper.HasImage(e.Data));
-            e.Effect = ok ? DragDropEffects.Copy : DragDropEffects.None;
-        }
-
-        void OnDragDrop(object sender, DragEventArgs e)
-        {
-            if (draggingOut) return;
-            string[] files = e.Data.GetData(DataFormats.FileDrop) as string[];
-            if (files != null && files.Any(ClipboardHelper.IsImageFile))
-            {
-                ImportFiles(files);
-                return;
-            }
-            Bitmap bmp = ClipboardHelper.ReadImage(e.Data);
-            if (bmp != null)
-                using (bmp) AddBitmap(bmp, "", true);
-        }
-    }
-
-    /// <summary>ListView with flicker-free drawing and roomy icon spacing.</summary>
-    sealed class ShotListView : ListView
-    {
-        readonly Size spacing;
-
-        public ShotListView(Size spacing)
-        {
-            this.spacing = spacing;
-            DoubleBuffered = true;
-        }
-
-        protected override void OnHandleCreated(EventArgs e)
-        {
-            base.OnHandleCreated(e);
-            Native.SetIconSpacing(this, spacing.Width, spacing.Height);
-        }
-    }
-
-    // ------------------------------------------------------------------------
-    // Settings window
-    // ------------------------------------------------------------------------
-    sealed class SettingsForm : Form
-    {
-        static readonly int[] RetentionDays = { 0, 7, 14, 30, 60, 90 };
-        static readonly string[] RetentionLabels =
-            { "أبداً", "بعد أسبوع", "بعد أسبوعين", "بعد شهر", "بعد شهرين", "بعد 3 شهور" };
-
-        readonly CheckBox chkAuto, chkHide, chkStartup, chkCtrl, chkAlt, chkShift, chkWin;
-        readonly ComboBox cboRetention, cboKey;
-        readonly List<Keys> keyChoices = new List<Keys>();
-
-        public SettingsForm(Settings s)
-        {
-            Text = "الإعدادات";
-            Font = Ui.BaseFont;
-            Icon = Ui.AppIcon(32);
-            RightToLeft = RightToLeft.Yes;
-            RightToLeftLayout = true;
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = false;
-            MinimizeBox = false;
-            ShowInTaskbar = false;
-            StartPosition = FormStartPosition.CenterParent;
-            AutoSize = true;
-            AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            Padding = new Padding(Ui.S(18));
-
-            FlowLayoutPanel root = new FlowLayoutPanel();
-            root.FlowDirection = FlowDirection.TopDown;
-            root.WrapContents = false;
-            root.AutoSize = true;
-            root.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-
-            chkAuto = MakeCheck("احفظ أي اسكرين شوت تلقائياً أول ما تاخدها", s.AutoCapture);
-            chkHide = MakeCheck("اخفي النافذة بعد ما أنسخ صورة (عشان تلصقها على طول)", s.HideAfterCopy);
-            chkStartup = MakeCheck("شغّل الأداة لوحدها مع الويندوز", s.RunAtStartup);
-            root.Controls.Add(chkAuto);
-            root.Controls.Add(chkHide);
-            root.Controls.Add(chkStartup);
-
-            // retention
-            FlowLayoutPanel rowRetention = MakeRow();
-            rowRetention.Margin = new Padding(0, Ui.S(14), 0, 0);
-            rowRetention.Controls.Add(MakeLabel("امسح الصور القديمة:"));
-            cboRetention = new ComboBox();
-            cboRetention.DropDownStyle = ComboBoxStyle.DropDownList;
-            cboRetention.Width = Ui.S(150);
-            cboRetention.Items.AddRange(RetentionLabels);
-            int ri = Array.IndexOf(RetentionDays, s.RetentionDays);
-            cboRetention.SelectedIndex = ri >= 0 ? ri : 3;
-            rowRetention.Controls.Add(cboRetention);
-            root.Controls.Add(rowRetention);
-            root.Controls.Add(MakeNote("الصور المثبتة عمرها ما بتتمسح لوحدها."));
-
-            // hotkey
-            FlowLayoutPanel rowHotkey = MakeRow();
-            rowHotkey.Margin = new Padding(0, Ui.S(14), 0, 0);
-            rowHotkey.Controls.Add(MakeLabel("اختصار فتح الأداة:"));
-            FlowLayoutPanel combo = MakeRow();
-            combo.RightToLeft = RightToLeft.No;   // key combos read left-to-right: Ctrl + Alt + S
-            chkCtrl = MakeCheck("Ctrl", (s.HotkeyMods & Native.MOD_CONTROL) != 0);
-            chkAlt = MakeCheck("Alt", (s.HotkeyMods & Native.MOD_ALT) != 0);
-            chkShift = MakeCheck("Shift", (s.HotkeyMods & Native.MOD_SHIFT) != 0);
-            chkWin = MakeCheck("Win", (s.HotkeyMods & Native.MOD_WIN) != 0);
-            cboKey = new ComboBox();
-            cboKey.DropDownStyle = ComboBoxStyle.DropDownList;
-            cboKey.Width = Ui.S(70);
-            for (Keys k = Keys.A; k <= Keys.Z; k++) keyChoices.Add(k);
-            for (Keys k = Keys.D0; k <= Keys.D9; k++) keyChoices.Add(k);
-            for (Keys k = Keys.F1; k <= Keys.F12; k++) keyChoices.Add(k);
-            foreach (Keys k in keyChoices) cboKey.Items.Add(Ui.KeyName(k));
-            int ki = keyChoices.IndexOf(s.HotkeyKey);
-            cboKey.SelectedIndex = ki >= 0 ? ki : keyChoices.IndexOf(Keys.S);
-            foreach (CheckBox c in new[] { chkCtrl, chkAlt, chkShift, chkWin })
-            {
-                c.Margin = new Padding(0, Ui.S(4), Ui.S(8), 0);
-                combo.Controls.Add(c);
-            }
-            combo.Controls.Add(MakeLabel("+"));
-            combo.Controls.Add(cboKey);
-            rowHotkey.Controls.Add(combo);
-            root.Controls.Add(rowHotkey);
-
-            // buttons
-            FlowLayoutPanel rowButtons = MakeRow();
-            rowButtons.Margin = new Padding(0, Ui.S(22), 0, 0);
-            Button ok = new Button();
-            ok.Text = "حفظ";
-            ok.AutoSize = true;
-            ok.MinimumSize = new Size(Ui.S(96), 0);
-            ok.Click += OnOk;
-            Button cancel = new Button();
-            cancel.Text = "إلغاء";
-            cancel.AutoSize = true;
-            cancel.MinimumSize = new Size(Ui.S(96), 0);
-            cancel.DialogResult = DialogResult.Cancel;
-            rowButtons.Controls.Add(ok);
-            rowButtons.Controls.Add(cancel);
-            root.Controls.Add(rowButtons);
-
-            AcceptButton = ok;
-            CancelButton = cancel;
-            Controls.Add(root);
-        }
-
-        int SelectedMods()
-        {
-            int m = 0;
-            if (chkCtrl.Checked) m |= Native.MOD_CONTROL;
-            if (chkAlt.Checked) m |= Native.MOD_ALT;
-            if (chkShift.Checked) m |= Native.MOD_SHIFT;
-            if (chkWin.Checked) m |= Native.MOD_WIN;
-            return m;
-        }
-
-        Keys SelectedKey()
-        {
-            return keyChoices[Math.Max(0, cboKey.SelectedIndex)];
-        }
-
-        void OnOk(object sender, EventArgs e)
-        {
-            Keys k = SelectedKey();
-            bool isFunctionKey = k >= Keys.F1 && k <= Keys.F12;
-            if (SelectedMods() == 0 && !isFunctionKey)
-            {
-                Ui.Warn(this, "لازم تختار Ctrl أو Alt (أو الاتنين) مع الحرف،\nعشان الاختصار ميبوظش الكتابة العادية.");
-                return;
-            }
-            DialogResult = DialogResult.OK;
-        }
-
-        public void ApplyTo(Settings s)
-        {
-            s.AutoCapture = chkAuto.Checked;
-            s.HideAfterCopy = chkHide.Checked;
-            s.RunAtStartup = chkStartup.Checked;
-            s.RetentionDays = RetentionDays[Math.Max(0, cboRetention.SelectedIndex)];
-            s.HotkeyMods = SelectedMods();
-            s.HotkeyKey = SelectedKey();
-        }
-
-        static CheckBox MakeCheck(string text, bool value)
-        {
-            CheckBox c = new CheckBox();
-            c.Text = text;
-            c.Checked = value;
-            c.AutoSize = true;
-            c.Margin = new Padding(0, Ui.S(4), 0, Ui.S(4));
-            return c;
-        }
-
-        static Label MakeLabel(string text)
-        {
-            Label l = new Label();
-            l.Text = text;
-            l.AutoSize = true;
-            l.Margin = new Padding(0, Ui.S(6), Ui.S(8), 0);
-            return l;
-        }
-
-        static Label MakeNote(string text)
-        {
-            Label l = MakeLabel(text);
-            l.ForeColor = Color.DimGray;
-            l.Margin = new Padding(0, Ui.S(2), 0, 0);
-            return l;
-        }
-
-        static FlowLayoutPanel MakeRow()
-        {
-            FlowLayoutPanel p = new FlowLayoutPanel();
-            p.FlowDirection = FlowDirection.LeftToRight;  // mirrored automatically in RTL
-            p.WrapContents = false;
-            p.AutoSize = true;
-            p.AutoSizeMode = AutoSizeMode.GrowAndShrink;
-            p.Margin = Padding.Empty;
-            return p;
         }
     }
 
@@ -1447,15 +362,21 @@ namespace ScreenshotKeeper
 
     sealed class Settings
     {
-        public bool AutoCapture = true;
+        public bool AutoCapture = true;        // screenshots
+        public bool AutoCaptureText = true;    // copied text
         public bool HideAfterCopy = true;
         public bool RunAtStartup = true;
         public int RetentionDays = 30;
         public int HotkeyMods = Native.MOD_CONTROL | Native.MOD_ALT;
         public Keys HotkeyKey = Keys.S;
+        public int ViewerHotkeyMods = Native.MOD_CONTROL | Native.MOD_ALT;
+        public Keys ViewerHotkeyKey = Keys.A;
+        public int ViewerZoom = 100;           // percent, on top of the screen scaling
+        public int LastTab;
         public bool TrayHintShown;
 
         public string HotkeyText { get { return Ui.FormatHotkey(HotkeyMods, HotkeyKey); } }
+        public string ViewerHotkeyText { get { return Ui.FormatHotkey(ViewerHotkeyMods, ViewerHotkeyKey); } }
 
         public static Settings Load()
         {
@@ -1472,11 +393,16 @@ namespace ScreenshotKeeper
                     switch (k)
                     {
                         case "AutoCapture": s.AutoCapture = v == "1"; break;
+                        case "AutoCaptureText": s.AutoCaptureText = v == "1"; break;
                         case "HideAfterCopy": s.HideAfterCopy = v == "1"; break;
                         case "RunAtStartup": s.RunAtStartup = v == "1"; break;
                         case "RetentionDays": s.RetentionDays = Math.Max(0, ParseInt(v, s.RetentionDays)); break;
                         case "HotkeyMods": s.HotkeyMods = ParseInt(v, s.HotkeyMods) & 0xF; break;
                         case "HotkeyKey": s.HotkeyKey = (Keys)ParseInt(v, (int)s.HotkeyKey); break;
+                        case "ViewerHotkeyMods": s.ViewerHotkeyMods = ParseInt(v, s.ViewerHotkeyMods) & 0xF; break;
+                        case "ViewerHotkeyKey": s.ViewerHotkeyKey = (Keys)ParseInt(v, (int)s.ViewerHotkeyKey); break;
+                        case "ViewerZoom": s.ViewerZoom = Math.Max(50, Math.Min(300, ParseInt(v, s.ViewerZoom))); break;
+                        case "LastTab": s.LastTab = Math.Max(0, Math.Min(2, ParseInt(v, 0))); break;
                         case "TrayHintShown": s.TrayHintShown = v == "1"; break;
                     }
                 }
@@ -1492,11 +418,16 @@ namespace ScreenshotKeeper
         {
             StringBuilder sb = new StringBuilder();
             sb.Append("AutoCapture=").Append(AutoCapture ? 1 : 0).Append("\r\n");
+            sb.Append("AutoCaptureText=").Append(AutoCaptureText ? 1 : 0).Append("\r\n");
             sb.Append("HideAfterCopy=").Append(HideAfterCopy ? 1 : 0).Append("\r\n");
             sb.Append("RunAtStartup=").Append(RunAtStartup ? 1 : 0).Append("\r\n");
             sb.Append("RetentionDays=").Append(RetentionDays).Append("\r\n");
             sb.Append("HotkeyMods=").Append(HotkeyMods).Append("\r\n");
             sb.Append("HotkeyKey=").Append((int)HotkeyKey).Append("\r\n");
+            sb.Append("ViewerHotkeyMods=").Append(ViewerHotkeyMods).Append("\r\n");
+            sb.Append("ViewerHotkeyKey=").Append((int)ViewerHotkeyKey).Append("\r\n");
+            sb.Append("ViewerZoom=").Append(ViewerZoom).Append("\r\n");
+            sb.Append("LastTab=").Append(LastTab).Append("\r\n");
             sb.Append("TrayHintShown=").Append(TrayHintShown ? 1 : 0).Append("\r\n");
             try { Util.WriteAllTextAtomic(Paths.SettingsFile, sb.ToString()); }
             catch (Exception ex) { Util.Log(ex); }
@@ -1517,6 +448,8 @@ namespace ScreenshotKeeper
         public static readonly string Thumbs = Path.Combine(Root, "thumbs");
         public static readonly string LibraryFile = Path.Combine(Root, "library.txt");
         public static readonly string SettingsFile = Path.Combine(Root, "settings.txt");
+        public static readonly string TextsFile = Path.Combine(Root, "texts.txt");
+        public static readonly string SnippetsFile = Path.Combine(Root, "snippets.txt");
         public static readonly string ErrorLog = Path.Combine(Root, "error.log");
 
         public static void Ensure()
@@ -1566,13 +499,62 @@ namespace ScreenshotKeeper
         /// </summary>
         public static bool LooksLikeScreenshot(IDataObject d)
         {
-            if (d == null) return false;
-            if (d.GetDataPresent("ExcludeClipboardContentFromMonitorProcessing")) return false;
+            if (d == null || IsPrivate(d)) return false;
             if (d.GetDataPresent(DataFormats.UnicodeText, false) || d.GetDataPresent(DataFormats.Text, false) ||
                 d.GetDataPresent(DataFormats.Rtf) || d.GetDataPresent(DataFormats.CommaSeparatedValue) ||
                 d.GetDataPresent(DataFormats.FileDrop))
                 return false;
             return HasImage(d);
+        }
+
+        /// <summary>
+        /// Password managers and similar apps mark what they copy so clipboard tools leave it alone.
+        /// </summary>
+        public static bool IsPrivate(IDataObject d)
+        {
+            if (d == null) return false;
+            if (d.GetDataPresent("ExcludeClipboardContentFromMonitorProcessing") ||
+                d.GetDataPresent("Clipboard Viewer Ignore"))
+                return true;
+            try
+            {
+                if (d.GetDataPresent("CanIncludeInClipboardHistory"))
+                {
+                    object o = d.GetData("CanIncludeInClipboardHistory");
+                    Stream st = o as Stream;
+                    if (st != null && st.Length >= 4)
+                    {
+                        byte[] b = new byte[4];
+                        st.Position = 0;
+                        st.Read(b, 0, 4);
+                        if (BitConverter.ToInt32(b, 0) == 0) return true;
+                    }
+                }
+            }
+            catch (Exception) { }
+            return false;
+        }
+
+        /// <summary>The copied text, or null if there is no (usable) text on the clipboard.</summary>
+        public static string ReadText(IDataObject d)
+        {
+            if (d == null) return null;
+            string t = null;
+            try
+            {
+                if (d.GetDataPresent(DataFormats.UnicodeText, false))
+                    t = d.GetData(DataFormats.UnicodeText, false) as string;
+                if (t == null && d.GetDataPresent(DataFormats.Text, true))
+                    t = d.GetData(DataFormats.Text, true) as string;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+            if (t == null) return null;
+            int nul = t.IndexOf('\0');
+            if (nul >= 0) t = t.Substring(0, nul);
+            return t.Trim().Length == 0 ? null : t;
         }
 
         public static Bitmap ReadImage(IDataObject d)
@@ -1736,14 +718,18 @@ namespace ScreenshotKeeper
     /// <summary>Hidden window that receives "clipboard changed" and global hotkey messages.</summary>
     sealed class MessageWindow : NativeWindow, IDisposable
     {
+        public const int HotkeyOpen = 1;      // show / hide the main window
+        public const int HotkeyViewer = 2;    // show the copied Arabic text properly
+
         const int WM_CLIPBOARDUPDATE = 0x031D;
         const int WM_HOTKEY = 0x0312;
-        const int HotkeyId = 0x5348;
+        const int HotkeyIdBase = 0x5340;
 
-        bool listening, hotkeyRegistered, disposed;
+        readonly HashSet<int> registered = new HashSet<int>();
+        bool listening, disposed;
 
         public event EventHandler ClipboardChanged;
-        public event EventHandler HotkeyPressed;
+        public event Action<int> HotkeyPressed;
 
         public MessageWindow()
         {
@@ -1753,18 +739,18 @@ namespace ScreenshotKeeper
             listening = Native.AddClipboardListener(Handle);
         }
 
-        public bool SetHotkey(int mods, Keys key)
+        public bool SetHotkey(int which, int mods, Keys key)
         {
-            ClearHotkey();
-            hotkeyRegistered = Native.RegisterHotkey(Handle, HotkeyId, mods, key);
-            return hotkeyRegistered;
+            ClearHotkey(which);
+            bool ok = Native.RegisterHotkey(Handle, HotkeyIdBase + which, mods, key);
+            if (ok) registered.Add(which);
+            return ok;
         }
 
-        void ClearHotkey()
+        public void ClearHotkey(int which)
         {
-            if (!hotkeyRegistered) return;
-            Native.UnregisterHotkey(Handle, HotkeyId);
-            hotkeyRegistered = false;
+            if (!registered.Remove(which)) return;
+            Native.UnregisterHotkey(Handle, HotkeyIdBase + which);
         }
 
         protected override void WndProc(ref Message m)
@@ -1774,10 +760,11 @@ namespace ScreenshotKeeper
                 EventHandler h = ClipboardChanged;
                 if (h != null) h(this, EventArgs.Empty);
             }
-            else if (m.Msg == WM_HOTKEY && m.WParam.ToInt64() == HotkeyId)
+            else if (m.Msg == WM_HOTKEY)
             {
-                EventHandler h = HotkeyPressed;
-                if (h != null) h(this, EventArgs.Empty);
+                int which = (int)(m.WParam.ToInt64() - HotkeyIdBase);
+                Action<int> h = HotkeyPressed;
+                if (h != null && registered.Contains(which)) h(which);
             }
             base.WndProc(ref m);
         }
@@ -1786,7 +773,8 @@ namespace ScreenshotKeeper
         {
             if (disposed) return;
             disposed = true;
-            ClearHotkey();
+            foreach (int which in registered.ToList())
+                ClearHotkey(which);
             if (listening) Native.RemoveClipboardListener(Handle);
             DestroyHandle();
         }
@@ -1841,6 +829,7 @@ namespace ScreenshotKeeper
             Startup.Apply(false);
             Util.TryDelete(DesktopShortcut);
             Util.TryDelete(StartMenuShortcut);
+            ArabicViewerForm.RemoveBrowserSettings();
         }
 
         static void CreateShortcut(string lnkPath)
@@ -1978,6 +967,8 @@ namespace ScreenshotKeeper
         public static readonly Color OkColor = Color.FromArgb(22, 128, 61);
         public static readonly Color WarnColor = Color.FromArgb(180, 83, 9);
         public static readonly Color ErrorColor = Color.FromArgb(185, 28, 28);
+        public static readonly Color Accent = Color.FromArgb(37, 99, 235);
+        public static readonly Color AccentSoft = Color.FromArgb(232, 240, 254);
         static readonly CultureInfo Culture = MakeCulture();
 
         public static int S(int px)
@@ -2021,13 +1012,24 @@ namespace ScreenshotKeeper
             return t.ToString("dddd d MMMM yyyy  -  h:mm tt", Culture);
         }
 
+        /// <summary>Arabic counting: zero / one / two / 3-10 / 11+.</summary>
+        public static string Count(int n, string zero, string one, string two, string few, string many)
+        {
+            if (n == 0) return zero;
+            if (n == 1) return one;
+            if (n == 2) return two;
+            if (n <= 10) return n + " " + few;
+            return n + " " + many;
+        }
+
         public static string CountText(int n)
         {
-            if (n == 0) return "مفيش صور";
-            if (n == 1) return "صورة واحدة";
-            if (n == 2) return "صورتين";
-            if (n <= 10) return n + " صور";
-            return n + " صورة";
+            return Count(n, "مفيش صور", "صورة واحدة", "صورتين", "صور", "صورة");
+        }
+
+        public static string TextCount(int n)
+        {
+            return Count(n, "مفيش نصوص", "نص واحد", "نصين", "نصوص", "نص");
         }
 
         public static string KeyName(Keys k)
@@ -2045,6 +1047,19 @@ namespace ScreenshotKeeper
             if ((mods & Native.MOD_WIN) != 0) parts.Add("Win");
             parts.Add(KeyName(key));
             return string.Join("+", parts);
+        }
+
+        /// <summary>Multi-line text boxes in .NET Framework ignore Ctrl+A; make it select everything.</summary>
+        public static void EnableSelectAll(TextBox tb)
+        {
+            tb.KeyDown += delegate(object sender, KeyEventArgs e)
+            {
+                if (e.Control && e.KeyCode == Keys.A)
+                {
+                    tb.SelectAll();
+                    e.SuppressKeyPress = true;
+                }
+            };
         }
 
         /// <summary>Keeps a left-to-right snippet (like "Ctrl+Alt+S") in order inside Arabic text.</summary>

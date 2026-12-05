@@ -26,7 +26,7 @@ ping -n 2 127.0.0.1 >nul
 if not exist "%APPDIR%" mkdir "%APPDIR%"
 
 echo  [1/2] Building ScreenshotKeeper.exe ...
-"%CSC%" /nologo /target:winexe /optimize+ /codepage:65001 /out:"%APPDIR%\ScreenshotKeeper.exe" /win32icon:src\app.ico /resource:src\app.ico,app.ico /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll src\ScreenshotKeeper.cs
+"%CSC%" /nologo /target:winexe /optimize+ /codepage:65001 /out:"%APPDIR%\ScreenshotKeeper.exe" /win32icon:src\app.ico /resource:src\app.ico,app.ico /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll src\*.cs
 if errorlevel 1 (
     echo.
     echo [X] Build failed. Please send the messages above so it can be fixed.
@@ -42,7 +42,8 @@ echo.
 echo  Done!
 echo   - Desktop icon : double-click it to open the app
 echo   - Keyboard     : Ctrl+Alt+S opens it from anywhere
-echo   - Tray icon    : next to the clock, it keeps saving your screenshots
+echo   - Ctrl+Alt+A   : shows copied Arabic text (from Claude etc.) the right way
+echo   - Tray icon    : next to the clock, it keeps saving screenshots and copied text
 echo.
 echo  This window will close in a few seconds...
 ping -n 8 127.0.0.1 >nul
